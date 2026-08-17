@@ -2,6 +2,7 @@ import { PrismaClient } from '@prisma/client'
 import bcrypt from 'bcryptjs'
 import { readdir } from 'node:fs/promises'
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
 
 const prisma = new PrismaClient()
 
@@ -41,22 +42,31 @@ async function main() {
   console.log('🌱 Seeding Le Cadran database...')
 
   // ── Admin user ───────────────────────────────────────────────────────
-  const adminPassword = await bcrypt.hash('admin123!', 12)
+  // Le mot de passe admin n'est plus fixé en dur : il vient de variables
+  // d'environnement, ou est généré aléatoirement (et affiché une seule fois
+  // dans les logs du seed) si elles ne sont pas fournies. Ça évite qu'un
+  // mot de passe admin connu se retrouve publiquement dans le dépôt.
+  const adminEmail = process.env.SEED_ADMIN_EMAIL || 'admin@lecadran.cm'
+  const adminPlainPassword = process.env.SEED_ADMIN_PASSWORD || randomBytes(12).toString('base64url')
+  const adminPassword = await bcrypt.hash(adminPlainPassword, 12)
   const admin = await prisma.user.upsert({
-    where: { email: 'admin@lecadran.cm' },
+    where: { email: adminEmail },
     update: {
       name: 'Admin Le Cadran',
       password: adminPassword,
       role: 'ADMIN',
     },
     create: {
-      email: 'admin@lecadran.cm',
+      email: adminEmail,
       name: 'Admin Le Cadran',
       password: adminPassword,
       role: 'ADMIN',
     },
   })
   console.log('✓ Admin user:', admin.email)
+  if (!process.env.SEED_ADMIN_PASSWORD) {
+    console.log('⚠ Aucun SEED_ADMIN_PASSWORD fourni — mot de passe généré (à noter, ne sera pas réaffiché) :', adminPlainPassword)
+  }
 
   const watchImages = await readPublicImageUrls('images/Montres')
   const montresCategoryImage = watchImages[0] ?? null
@@ -774,8 +784,12 @@ async function main() {
 
   console.log('\n✅ Seed terminé avec succès !')
   console.log('─────────────────────────────────')
-  console.log('Admin email:    admin@lecadran.cm')
-  console.log('Admin password: admin123!')
+  console.log('Admin email:   ', adminEmail)
+  console.log(
+    process.env.SEED_ADMIN_PASSWORD
+      ? 'Admin password: (celui fourni via SEED_ADMIN_PASSWORD)'
+      : 'Admin password: voir le message ⚠ ci-dessus (généré, affiché une seule fois)'
+  )
   console.log('─────────────────────────────────')
 }
 

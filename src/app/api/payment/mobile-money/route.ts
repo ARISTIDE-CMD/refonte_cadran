@@ -67,11 +67,32 @@ export async function POST(req: NextRequest) {
 
 // GET /api/payment/mobile-money?reference=XXX - Vérifier le statut
 export async function GET(req: NextRequest) {
+  const session = await auth()
+  if (!session?.user?.id) {
+    return NextResponse.json({ error: 'Non authentifié' }, { status: 401 })
+  }
+
   const { searchParams } = new URL(req.url)
   const reference = searchParams.get('reference')
 
   if (!reference) {
     return NextResponse.json({ error: 'reference requis' }, { status: 400 })
+  }
+
+  const isAdmin = ['ADMIN', 'SUPER_ADMIN'].includes((session.user as any).role)
+
+  // Vérifier que la référence correspond bien à une commande de l'utilisateur
+  // (ou que l'appelant est admin) avant de synchroniser/retourner un statut.
+  const order = await prisma.order.findFirst({
+    where: {
+      OR: [{ paymentRef: reference }, { mobileMoneyRef: reference }],
+      ...(isAdmin ? {} : { userId: session.user.id }),
+    },
+    select: { id: true },
+  })
+
+  if (!order) {
+    return NextResponse.json({ error: 'Référence introuvable' }, { status: 404 })
   }
 
   const result = await syncNotchPayPayment(reference)

@@ -6,6 +6,13 @@ import { generateOrderNumber } from '@/lib/utils'
 import { parseStoredPhone, validatePhoneForCountry } from '@/lib/phone'
 import { notifyOrderRecordedWorkflow } from '@/lib/order-workflow'
 
+class InsufficientStockError extends Error {
+  constructor(productName: string) {
+    super(`Stock insuffisant pour ${productName}`)
+    this.name = 'InsufficientStockError'
+  }
+}
+
 // GET /api/orders (mes commandes)
 export async function GET(req: NextRequest) {
   const session = await auth()
@@ -114,7 +121,16 @@ export async function POST(req: NextRequest) {
     }
 
     let finalAddressId = addressId
-    if (!addressId && normalizedNewAddress) {
+    if (addressId) {
+      // Contrôle d'accès objet : l'adresse fournie doit appartenir à l'utilisateur.
+      const ownedAddress = await prisma.address.findFirst({
+        where: { id: addressId, userId },
+        select: { id: true },
+      })
+      if (!ownedAddress) {
+        return NextResponse.json({ error: 'Adresse invalide' }, { status: 403 })
+      }
+    } else if (normalizedNewAddress) {
       const addr = await prisma.address.create({
         data: { userId, ...normalizedNewAddress },
       })
@@ -161,17 +177,27 @@ export async function POST(req: NextRequest) {
         },
       })
 
+      // Décrémentation atomique et conditionnelle : la mise à jour n'affecte
+      // une ligne que si le stock disponible est encore suffisant au moment
+      // de l'écriture. Ça ferme la race condition entre deux commandes
+      // concurrentes sur le même produit/variant.
       for (const item of cartItems) {
         if (item.variantId) {
-          await tx.productVariant.update({
-            where: { id: item.variantId },
+          const result = await tx.productVariant.updateMany({
+            where: { id: item.variantId, stock: { gte: item.quantity } },
             data: { stock: { decrement: item.quantity } },
           })
+          if (result.count === 0) {
+            throw new InsufficientStockError(item.product.name)
+          }
         } else {
-          await tx.product.update({
-            where: { id: item.productId },
+          const result = await tx.product.updateMany({
+            where: { id: item.productId, stock: { gte: item.quantity } },
             data: { stock: { decrement: item.quantity } },
           })
+          if (result.count === 0) {
+            throw new InsufficientStockError(item.product.name)
+          }
         }
       }
 
@@ -311,13 +337,13 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(order, { status: 201 })
   } catch (error: any) {
+    if (error instanceof InsufficientStockError) {
+      return NextResponse.json({ error: error.message }, { status: 409 })
+    }
+
     console.error('Unhandled JSON/Server error inside /api/orders POST:', error)
     return NextResponse.json(
-      {
-        error:
-          error?.message ||
-          'Erreur systeme interne. Le serveur a rencontre un probleme inattendu.',
-      },
+      { error: 'Erreur système interne. Le serveur a rencontré un problème inattendu.' },
       { status: 500 }
     )
   }

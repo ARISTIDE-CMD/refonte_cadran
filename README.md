@@ -83,7 +83,7 @@ npm run db:seed
 ```
 
 Après le seed, vous avez :
-- **Admin** : `admin@lecadran.cm` / `admin123!`
+- **Admin** : `admin@lecadran.cm` (ou `SEED_ADMIN_EMAIL` si défini). Le mot de passe n'est plus fixé en dur — définissez `SEED_ADMIN_PASSWORD` dans votre `.env` avant de seeder, sinon un mot de passe aléatoire est généré et affiché **une seule fois** dans les logs du seed.
 - 4 produits démo (2 montres Seiko, 1 Tissot, 1 chaîne or)
 - 2 catégories + 5 marques
 

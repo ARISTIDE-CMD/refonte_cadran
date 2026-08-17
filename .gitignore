@@ -21,3 +21,8 @@ public/workbox-*.js
 .DS_Store
 
 client_secret*.json
+*.pem
+*.key
+*credentials*.json
+google-*.json
+service-account*.json
