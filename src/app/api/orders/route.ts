@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse, unstable_after } from 'next/server'
 import { auth } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
-import { syncProductsInTypesenseByIds } from '@/lib/typesense/products'
 import { generateOrderNumber } from '@/lib/utils'
 import { parseStoredPhone, validatePhoneForCountry } from '@/lib/phone'
-import { notifyOrderRecordedWorkflow } from '@/lib/order-workflow'
+import { enqueueOutboxEvent } from '@/lib/outbox'
+import { tryProcessOutboxEventNow } from '@/lib/outbox-processor'
+import { OUTBOX_EVENT_TYPES, type OrderCreatedEventPayload } from '@/lib/outbox-handlers'
 
 class InsufficientStockError extends Error {
   constructor(productName: string) {
@@ -137,6 +138,11 @@ export async function POST(req: NextRequest) {
       finalAddressId = addr.id
     }
 
+    const dbUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, name: true, phone: true },
+    })
+
     const subtotal = cartItems.reduce((sum, item) => {
       const price = item.variant?.price ?? item.product.price
       return sum + price * item.quantity
@@ -203,139 +209,89 @@ export async function POST(req: NextRequest) {
 
       await tx.cartItem.deleteMany({ where: { userId } })
 
-      return newOrder
-    })
-
-    const productIdsToSync = [...new Set(cartItems.map((item) => item.productId))]
-    const orderTotalLabel = order.total.toLocaleString()
-
-    unstable_after(async () => {
-      // 1. Sync Typesense (toujours faire ça en premier)
-      if (productIdsToSync.length > 0) {
-        try {
-          await syncProductsInTypesenseByIds(productIdsToSync)
-        } catch (error) {
-          console.error('[ORDER_TYPESENSE_SYNC]', error)
-        }
-      }
-
-      // 2. Notifications et Emails
-      try {
-        const [{ sendNotificationToAdmins, sendNotificationToUser }, emailModule, dbUser] =
-          await Promise.all([
-            import('@/lib/notifications'),
-            import('@/lib/transactional-email'),
-            prisma.user.findUnique({
-              where: { id: userId },
-              select: { email: true, name: true, phone: true },
-            }),
-          ])
-
-        await notifyOrderRecordedWorkflow({
-          source: 'api-orders-post',
-          order: {
-            id: order.id,
-            orderNumber: order.orderNumber,
-            userId,
-            addressId: order.addressId,
-            status: order.status,
-            paymentStatus: order.paymentStatus,
-            paymentMethod: order.paymentMethod,
-            subtotal: order.subtotal,
-            shippingCost: order.shippingCost,
-            total: order.total,
-            notes: order.notes,
-            paymentRef: order.paymentRef,
-            mobileMoneyRef: order.mobileMoneyRef,
-            mobileMoneyPhone: order.mobileMoneyPhone,
-            createdAt: order.createdAt,
-            updatedAt: order.updatedAt,
-          },
-          customer: {
-            id: userId,
-            email: dbUser?.email ?? null,
-            name: dbUser?.name ?? null,
-            phone: dbUser?.phone ?? null,
-          },
-          address: order.address
-            ? {
-                id: order.address.id,
-                label: order.address.label,
-                fullName: order.address.fullName,
-                phone: order.address.phone,
-                street: order.address.street,
-                district: order.address.district,
-                city: order.address.city,
-                country: order.address.country,
-                isDefault: order.address.isDefault,
-              }
-            : null,
-          items: cartItems.map((item) => {
-            const unitPrice = item.variant?.price ?? item.product.price
-
-            return {
-              productId: item.productId,
-              variantId: item.variantId ?? null,
-              productSlug: item.product.slug,
-              name: item.product.name,
-              quantity: item.quantity,
-              unitPrice,
-              lineTotal: unitPrice * item.quantity,
-              image: item.product.images?.[0]?.url ?? null,
-              brand: item.product.brand?.name ?? null,
-              category: item.product.category?.name ?? null,
-              variantName: item.variant?.name ?? null,
-              variantValue: item.variant?.value ?? null,
+      const outboxPayload: OrderCreatedEventPayload = {
+        source: 'api-orders-post',
+        order: {
+          id: newOrder.id,
+          orderNumber: newOrder.orderNumber,
+          userId,
+          addressId: newOrder.addressId,
+          status: newOrder.status,
+          paymentStatus: newOrder.paymentStatus,
+          paymentMethod: newOrder.paymentMethod,
+          subtotal: newOrder.subtotal,
+          shippingCost: newOrder.shippingCost,
+          total: newOrder.total,
+          notes: newOrder.notes,
+          paymentRef: newOrder.paymentRef,
+          mobileMoneyRef: newOrder.mobileMoneyRef,
+          mobileMoneyPhone: newOrder.mobileMoneyPhone,
+          createdAt: newOrder.createdAt,
+          updatedAt: newOrder.updatedAt,
+        },
+        customer: {
+          id: userId,
+          email: dbUser?.email ?? null,
+          name: dbUser?.name ?? null,
+          phone: dbUser?.phone ?? null,
+        },
+        address: newOrder.address
+          ? {
+              id: newOrder.address.id,
+              label: newOrder.address.label,
+              fullName: newOrder.address.fullName,
+              phone: newOrder.address.phone,
+              street: newOrder.address.street,
+              district: newOrder.address.district,
+              city: newOrder.address.city,
+              country: newOrder.address.country,
+              isDefault: newOrder.address.isDefault,
             }
-          }),
-        })
+          : null,
+        items: cartItems.map((item) => {
+          const unitPrice = item.variant?.price ?? item.product.price
+          return {
+            productId: item.productId,
+            variantId: item.variantId ?? null,
+            productSlug: item.product.slug,
+            name: item.product.name,
+            quantity: item.quantity,
+            unitPrice,
+            lineTotal: unitPrice * item.quantity,
+            image: item.product.images?.[0]?.url ?? null,
+            brand: item.product.brand?.name ?? null,
+            category: item.product.category?.name ?? null,
+            variantName: item.variant?.name ?? null,
+            variantValue: item.variant?.value ?? null,
+          }
+        }),
+        productIdsToSync: [...new Set(cartItems.map((item) => item.productId))],
+      }
 
-        if (isMobilePayment) return
+      // Écrit DANS la même transaction que la commande : soit les deux
+      // sont committés ensemble, soit aucun des deux ne l'est. Une commande
+      // ne peut donc jamais exister "silencieusement" sans que ses side
+      // effects (Typesense, emails, notifications, n8n) soient garantis
+      // d'être au moins tentés — immédiatement, ou plus tard via le cron
+      // de retry si le process meurt avant.
+      const outboxEvent = await enqueueOutboxEvent(tx, OUTBOX_EVENT_TYPES.ORDER_CREATED, outboxPayload)
 
-        const sideEffects: Promise<unknown>[] = [
-          sendNotificationToAdmins(
-            'Nouvelle commande',
-            `Commande #${order.orderNumber} d'un montant de ${orderTotalLabel} FCFA.`,
-            { orderId: order.id, orderNumber: order.orderNumber },
-            { type: 'ORDER', url: `/admin/orders/${order.id}` }
-          ),
-          sendNotificationToUser(
-            userId,
-            'Commande enregistree',
-            `Votre commande #${order.orderNumber} a bien ete creee.`,
-            { orderId: order.id, orderNumber: order.orderNumber },
-            { type: 'ORDER', url: `/shop/orders/${order.id}` }
-          ),
-          emailModule.sendOrderAlertToAdminsEmail(order, dbUser),
-        ]
+      return { newOrder, outboxEventId: outboxEvent.id }
+    })
 
-        if (dbUser?.email) {
-          sideEffects.push(
-            emailModule.sendOrderConfirmationEmail(
-              dbUser.email,
-              dbUser.name || 'Client',
-              order
-            )
-          )
-        }
-
-        const results = await Promise.allSettled(sideEffects)
-        const rejected = results.filter(
-          (result): result is PromiseRejectedResult => result.status === 'rejected'
-        )
-
-        if (rejected.length > 0) {
-          console.error(
-            '[ORDER_BACKGROUND_SIDE_EFFECTS]',
-            rejected.map((result) => result.reason)
-          )
-        }
+    // Tentative de traitement immédiat en best-effort (faible latence pour
+    // l'utilisateur). Si ça échoue ou si le process est tué avant la fin,
+    // l'événement reste PENDING et sera repris par le cron
+    // (/api/internal/outbox/process) avec retry/backoff — rien n'est perdu.
+    unstable_after(async () => {
+      try {
+        await tryProcessOutboxEventNow(order.outboxEventId)
       } catch (error) {
-        console.error('[ORDER_BACKGROUND_NOTIFY]', error)
+        console.error('[ORDER_OUTBOX_IMMEDIATE_PROCESS]', error)
       }
     })
 
-    return NextResponse.json(order, { status: 201 })
+    return NextResponse.json(order.newOrder, { status: 201 })
   } catch (error: any) {
     if (error instanceof InsufficientStockError) {
       return NextResponse.json({ error: error.message }, { status: 409 })
