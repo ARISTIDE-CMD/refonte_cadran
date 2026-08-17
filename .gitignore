@@ -19,3 +19,5 @@ public/workbox-*.js
 
 *.log
 .DS_Store
+
+client_secret*.json
