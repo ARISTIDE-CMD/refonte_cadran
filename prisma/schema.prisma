@@ -275,6 +275,12 @@ model Order {
   address          Address?                 @relation(fields: [addressId], references: [id])
   user             User                     @relation(fields: [userId], references: [id])
 
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([paymentStatus, createdAt])
+  @@index([createdAt])
+  @@index([paymentRef])
+  @@index([mobileMoneyRef])
   @@map("orders")
 }
 

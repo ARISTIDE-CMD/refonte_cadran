@@ -11,7 +11,7 @@ stages:
   - deploy
 
 default:
-  image: node:20-bullseye
+  image: node:24-bullseye
   interruptible: true
   cache:
     key:
